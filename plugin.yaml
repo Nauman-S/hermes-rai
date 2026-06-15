@@ -1,0 +1,18 @@
+name: cloud-relay-platform
+label: Cloud Relay
+kind: platform
+version: 1.0.0
+description: >
+  Cloud Relay gateway adapter for Hermes Agent. Dials OUT to a remote
+  relay server over HTTP long-poll (NAT/firewall friendly), receiving browser
+  chat requests and streaming the agent's replies back.
+author: RAI
+requires_env:
+  - name: CLOUD_RELAY_URL
+    description: "Relay server base URL (e.g. https://relay.example.com)"
+    prompt: "Cloud relay URL"
+    secret: false
+  - name: CLOUD_RELAY_TOKEN
+    description: "Bearer token issued by the relay web UI"
+    prompt: "Cloud relay token"
+    secret: true
