@@ -29,7 +29,7 @@ values (saved to your `.env`):
 
 | Variable | Description |
 |---|---|
-| `CLOUD_RELAY_URL` | Relay server base URL, e.g. `https://relay.example.com` |
+| `CLOUD_RELAY_URL` | HTTPS relay server base URL, e.g. `https://relay.example.com` (`http://` is accepted only for loopback development) |
 | `CLOUD_RELAY_TOKEN` | Bearer token issued by the relay web UI (kept secret) |
 
 ### Enable it

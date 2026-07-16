@@ -17,10 +17,12 @@ Or via env (overrides config.yaml): CLOUD_RELAY_URL, CLOUD_RELAY_TOKEN.
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import os
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from gateway.platforms.base import (
     BasePlatformAdapter,
@@ -37,10 +39,66 @@ RECONNECT_DELAYS = [1, 2, 4, 8, 16, 30]
 POLL_PATH = "/api/poll"
 RESPOND_PATH = "/api/respond"
 PUSH_PATH = "/api/push"
+MAX_RELAY_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_FRAME_BYTES = 1024 * 1024
+MAX_ENCODED_FRAME_CHARS = ((MAX_FRAME_BYTES + 2) // 3) * 4
+MAX_MESSAGE_CHARS = 256 * 1024
+MAX_MESSAGES = 1000
+MAX_IDENTIFIER_CHARS = 1024
+
+
+class RelayResponseError(Exception):
+    pass
 
 
 def _cfg(config) -> dict:
     return getattr(config, "extra", {}) or {}
+
+
+def _is_secure_relay_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        parsed.port
+    except ValueError:
+        return False
+    if (
+        not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme != "http":
+        return False
+    if parsed.hostname.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_token(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 4096
+        and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+    )
+
+
+def _is_valid_identifier(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= MAX_IDENTIFIER_CHARS
+        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+    )
 
 
 def check_requirements() -> bool:
@@ -54,9 +112,27 @@ def check_requirements() -> bool:
 
 def validate_config(config) -> bool:
     extra = _cfg(config)
-    return bool(os.getenv("CLOUD_RELAY_URL") or extra.get("relay_url")) and bool(
-        os.getenv("CLOUD_RELAY_TOKEN") or extra.get("token")
-    )
+    relay_url = os.getenv("CLOUD_RELAY_URL") or extra.get("relay_url")
+    token = os.getenv("CLOUD_RELAY_TOKEN") or extra.get("token")
+    return _is_secure_relay_url(relay_url) and _is_valid_token(token)
+
+
+async def _read_json_response(resp) -> Any:
+    if (
+        resp.content_length is not None
+        and resp.content_length > MAX_RELAY_RESPONSE_BYTES
+    ):
+        raise RelayResponseError("relay response exceeds size limit")
+    try:
+        body = await resp.content.readexactly(MAX_RELAY_RESPONSE_BYTES + 1)
+    except asyncio.IncompleteReadError as err:
+        body = err.partial
+    if len(body) > MAX_RELAY_RESPONSE_BYTES:
+        raise RelayResponseError("relay response exceeds size limit")
+    try:
+        return json.loads(body)
+    except (UnicodeError, ValueError) as err:
+        raise RelayResponseError("relay returned invalid JSON") from err
 
 
 def is_connected(config) -> bool:
@@ -70,10 +146,10 @@ class CloudRelayAdapter(BasePlatformAdapter):
     def __init__(self, config, platform: "Platform" = Platform.WEBHOOK):
         super().__init__(config, platform)
         extra = _cfg(config)
-        self.relay_url = (
-            os.getenv("CLOUD_RELAY_URL") or extra.get("relay_url", "")
-        ).rstrip("/")
-        self.token = os.getenv("CLOUD_RELAY_TOKEN") or extra.get("token", "")
+        relay_url = os.getenv("CLOUD_RELAY_URL") or extra.get("relay_url", "")
+        token = os.getenv("CLOUD_RELAY_TOKEN") or extra.get("token", "")
+        self.relay_url = relay_url.rstrip("/") if isinstance(relay_url, str) else ""
+        self.token = token if isinstance(token, str) else ""
         self.username: Optional[str] = None
         self._session = None
         self._poll_task: Optional[asyncio.Task] = None
@@ -81,8 +157,8 @@ class CloudRelayAdapter(BasePlatformAdapter):
 
     # ── lifecycle ────────────────────────────────────────────────────────
     async def connect(self) -> bool:
-        if not self.relay_url or not self.token:
-            logger.error("[cloud-relay] missing relay_url/token")
+        if not _is_secure_relay_url(self.relay_url) or not _is_valid_token(self.token):
+            logger.error("[cloud-relay] invalid relay_url/token")
             return False
         import aiohttp
 
@@ -106,26 +182,37 @@ class CloudRelayAdapter(BasePlatformAdapter):
         while self._running:
             try:
                 url = f"{self.relay_url}{POLL_PATH}"
-                if self.username:
-                    url += f"?username={self.username}"
+                params = {"username": self.username} if self.username else None
                 async with self._session.get(
-                    url, headers={"Authorization": f"Bearer {self.token}"}
+                    url,
+                    params=params,
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    allow_redirects=False,
                 ) as resp:
                     if resp.status == 204:  # long-poll timeout, re-poll
                         self._reconnect_attempt = 0
                         continue
-                    if resp.status == 401:
-                        logger.error("[cloud-relay] 401 — bad token, stopping")
+                    if resp.status in (401, 403):
+                        logger.error(
+                            "[cloud-relay] %s — authentication rejected, stopping",
+                            resp.status,
+                        )
                         self._running = False
                         return
+                    if resp.status != 200:
+                        raise RelayResponseError(
+                            f"unexpected poll status {resp.status}"
+                        )
                     if not self.username:
-                        self.username = resp.headers.get("x-username")
-                    msg = await resp.json()
+                        username = resp.headers.get("x-username")
+                        if username is not None and _is_valid_identifier(username):
+                            self.username = username
+                    msg = await _read_json_response(resp)
                     self._reconnect_attempt = 0
                     await self._dispatch(msg)
             except asyncio.CancelledError:
                 return
-            except (aiohttp.ClientError, OSError) as err:
+            except (aiohttp.ClientError, OSError, RelayResponseError) as err:
                 delay = RECONNECT_DELAYS[
                     min(self._reconnect_attempt, len(RECONNECT_DELAYS) - 1)
                 ]
@@ -133,16 +220,56 @@ class CloudRelayAdapter(BasePlatformAdapter):
                 logger.warning("[cloud-relay] poll error: %s, retry in %ss", err, delay)
                 await asyncio.sleep(delay)
 
-    async def _dispatch(self, msg: Dict[str, Any]) -> None:
+    async def _dispatch(self, msg: Any) -> None:
         """Decode a relay frame and hand it to the Hermes agent."""
+        if not isinstance(msg, dict):
+            logger.warning("[cloud-relay] bad frame: expected an object")
+            return
+        encoded_body = msg.get("body")
+        if (
+            not isinstance(encoded_body, str)
+            or len(encoded_body) > MAX_ENCODED_FRAME_CHARS
+        ):
+            logger.warning("[cloud-relay] bad frame: invalid body")
+            return
         try:
-            payload = json.loads(base64.b64decode(msg["body"]).decode())
-        except Exception as err:  # noqa: BLE001
+            decoded_body = base64.b64decode(encoded_body, validate=True)
+            if len(decoded_body) > MAX_FRAME_BYTES:
+                raise ValueError("decoded body exceeds size limit")
+            payload = json.loads(decoded_body)
+        except (TypeError, ValueError) as err:
             logger.warning("[cloud-relay] bad frame: %s", err)
             return
 
+        if not isinstance(payload, dict):
+            logger.warning("[cloud-relay] bad frame: expected payload object")
+            return
         messages = payload.get("messages", [])
-        user_id = payload.get("user", "anon")
+        user_id = payload.get("user")
+        run_id = msg.get("runId")
+        session_key = msg.get("sessionKey")
+        if (
+            not isinstance(messages, list)
+            or len(messages) > MAX_MESSAGES
+            or not _is_valid_identifier(user_id)
+            or not _is_valid_identifier(run_id)
+            or not _is_valid_identifier(session_key)
+        ):
+            logger.warning("[cloud-relay] bad frame: invalid routing or messages")
+            return
+        if any(
+            not isinstance(message, dict)
+            or (
+                message.get("role") in ("system", "user")
+                and (
+                    not isinstance(message.get("content"), str)
+                    or len(message["content"]) > MAX_MESSAGE_CHARS
+                )
+            )
+            for message in messages
+        ):
+            logger.warning("[cloud-relay] bad frame: invalid message")
+            return
         text = next(
             (m.get("content", "") for m in reversed(messages) if m.get("role") == "user"),
             "",
@@ -155,8 +282,11 @@ class CloudRelayAdapter(BasePlatformAdapter):
             return
 
         # Stash routing for send() to reply on the right request.
-        self._active_request = {"runId": msg.get("runId", ""), "userId": user_id,
-                                "sessionKey": msg.get("sessionKey", "")}
+        self._active_request = {
+            "runId": run_id,
+            "userId": user_id,
+            "sessionKey": session_key,
+        }
 
         source = self.build_source(
             chat_id=user_id, chat_name=user_id, chat_type="dm",
@@ -197,8 +327,9 @@ class CloudRelayAdapter(BasePlatformAdapter):
             headers={"Authorization": f"Bearer {self.token}",
                      "Content-Type": "application/json"},
             json=body,
+            allow_redirects=False,
         ) as resp:
-            if resp.status >= 400:
+            if not 200 <= resp.status < 300:
                 raise RuntimeError(f"{path} -> {resp.status}")
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
