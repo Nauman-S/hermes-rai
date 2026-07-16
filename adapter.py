@@ -89,13 +89,28 @@ class CloudRelayAdapter(BasePlatformAdapter):
         self._session = aiohttp.ClientSession()
         self._running = True
         self._poll_task = asyncio.create_task(self._poll_loop())
+        self._poll_task.add_done_callback(self._on_poll_done)
         logger.info("[cloud-relay] connected, polling %s", self.relay_url)
         return True
+
+    def _on_poll_done(self, task: "asyncio.Task") -> None:
+        """Surface a crashed poll task instead of letting it die silently."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                "[cloud-relay] poll loop terminated unexpectedly: %r", exc, exc_info=exc
+            )
 
     async def disconnect(self) -> None:
         self._running = False
         if self._poll_task:
             self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
         if self._session:
             await self._session.close()
 
@@ -118,20 +133,45 @@ class CloudRelayAdapter(BasePlatformAdapter):
                         logger.error("[cloud-relay] 401 — bad token, stopping")
                         self._running = False
                         return
+                    if resp.status != 200:
+                        # Any other status is unexpected; back off and retry
+                        # rather than mis-parsing the body as a request frame.
+                        detail = (await resp.text())[:200]
+                        raise aiohttp.ClientResponseError(
+                            resp.request_info,
+                            resp.history,
+                            status=resp.status,
+                            message=detail,
+                        )
                     if not self.username:
                         self.username = resp.headers.get("x-username")
                     msg = await resp.json()
                     self._reconnect_attempt = 0
-                    await self._dispatch(msg)
             except asyncio.CancelledError:
                 return
             except (aiohttp.ClientError, OSError) as err:
-                delay = RECONNECT_DELAYS[
-                    min(self._reconnect_attempt, len(RECONNECT_DELAYS) - 1)
-                ]
-                self._reconnect_attempt += 1
+                delay = self._next_backoff()
                 logger.warning("[cloud-relay] poll error: %s, retry in %ss", err, delay)
                 await asyncio.sleep(delay)
+                continue
+
+            # Handle the frame outside the network try-block: a failure in the
+            # agent handler must not trigger a reconnect or kill the loop.
+            try:
+                await self._dispatch(msg)
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "[cloud-relay] failed to handle relay message; continuing"
+                )
+
+    def _next_backoff(self) -> int:
+        delay = RECONNECT_DELAYS[
+            min(self._reconnect_attempt, len(RECONNECT_DELAYS) - 1)
+        ]
+        self._reconnect_attempt += 1
+        return delay
 
     async def _dispatch(self, msg: Dict[str, Any]) -> None:
         """Decode a relay frame and hand it to the Hermes agent."""
@@ -189,6 +229,7 @@ class CloudRelayAdapter(BasePlatformAdapter):
                 })
             return SendResult(success=True, message_id=f"relay-{chat_id}")
         except Exception as err:  # noqa: BLE001
+            logger.warning("[cloud-relay] send to %s failed: %s", chat_id, err)
             return SendResult(success=False, error=str(err), retryable=True)
 
     async def _post(self, path: str, body: dict) -> None:
