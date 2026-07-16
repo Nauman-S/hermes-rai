@@ -9,7 +9,7 @@ description: >
 author: RAI
 requires_env:
   - name: CLOUD_RELAY_URL
-    description: "Relay server base URL (e.g. https://relay.example.com)"
+    description: "HTTPS relay server base URL (e.g. https://relay.example.com)"
     prompt: "Cloud relay URL"
     secret: false
   - name: CLOUD_RELAY_TOKEN
