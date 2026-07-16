@@ -43,6 +43,11 @@ def _cfg(config) -> dict:
     return getattr(config, "extra", {}) or {}
 
 
+def _resolve(config, env_var: str, cfg_key: str, default: str = "") -> str:
+    """Resolve a setting: env var wins over config.extra[cfg_key]."""
+    return os.getenv(env_var) or _cfg(config).get(cfg_key, default)
+
+
 def check_requirements() -> bool:
     """Verify dependencies are importable (called before instantiation)."""
     try:
@@ -53,9 +58,8 @@ def check_requirements() -> bool:
 
 
 def validate_config(config) -> bool:
-    extra = _cfg(config)
-    return bool(os.getenv("CLOUD_RELAY_URL") or extra.get("relay_url")) and bool(
-        os.getenv("CLOUD_RELAY_TOKEN") or extra.get("token")
+    return bool(_resolve(config, "CLOUD_RELAY_URL", "relay_url")) and bool(
+        _resolve(config, "CLOUD_RELAY_TOKEN", "token")
     )
 
 
@@ -69,11 +73,8 @@ class CloudRelayAdapter(BasePlatformAdapter):
 
     def __init__(self, config, platform: "Platform" = Platform.WEBHOOK):
         super().__init__(config, platform)
-        extra = _cfg(config)
-        self.relay_url = (
-            os.getenv("CLOUD_RELAY_URL") or extra.get("relay_url", "")
-        ).rstrip("/")
-        self.token = os.getenv("CLOUD_RELAY_TOKEN") or extra.get("token", "")
+        self.relay_url = _resolve(config, "CLOUD_RELAY_URL", "relay_url").rstrip("/")
+        self.token = _resolve(config, "CLOUD_RELAY_TOKEN", "token")
         self.username: Optional[str] = None
         self._session = None
         self._poll_task: Optional[asyncio.Task] = None
@@ -105,11 +106,11 @@ class CloudRelayAdapter(BasePlatformAdapter):
 
         while self._running:
             try:
-                url = f"{self.relay_url}{POLL_PATH}"
+                url = self._url(POLL_PATH)
                 if self.username:
                     url += f"?username={self.username}"
                 async with self._session.get(
-                    url, headers={"Authorization": f"Bearer {self.token}"}
+                    url, headers=self._headers()
                 ) as resp:
                     if resp.status == 204:  # long-poll timeout, re-poll
                         self._reconnect_attempt = 0
@@ -191,11 +192,19 @@ class CloudRelayAdapter(BasePlatformAdapter):
         except Exception as err:  # noqa: BLE001
             return SendResult(success=False, error=str(err), retryable=True)
 
+    def _url(self, path: str) -> str:
+        return f"{self.relay_url}{path}"
+
+    def _headers(self, *, json_body: bool = False) -> Dict[str, str]:
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
     async def _post(self, path: str, body: dict) -> None:
         async with self._session.post(
-            f"{self.relay_url}{path}",
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json"},
+            self._url(path),
+            headers=self._headers(json_body=True),
             json=body,
         ) as resp:
             if resp.status >= 400:
